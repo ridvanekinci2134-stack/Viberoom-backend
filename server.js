@@ -5,6 +5,7 @@ const express = require('express');
 const http = require('http');
 const cors = require('cors');
 const { Server } = require('socket.io');
+const { AccessToken } = require('livekit-server-sdk');
 
 const PORT = Number(process.env.PORT || 3000);
 
@@ -42,6 +43,49 @@ app.get('/', (req, res) => {
 
 app.get('/health', (req, res) => {
   res.json({ status: 'ok' });
+});
+app.post('/livekit/token', async (req, res) => {
+  try {
+    const roomName = String(req.body.roomName || '').trim();
+    const participantName = String(req.body.participantName || '').trim();
+
+    if (!roomName || !participantName) {
+      return res.status(400).json({
+        error: 'Oda adı ve kullanıcı adı gerekli.'
+      });
+    }
+
+    const apiKey = process.env.LIVEKIT_API_KEY;
+    const apiSecret = process.env.LIVEKIT_API_SECRET;
+
+    if (!apiKey || !apiSecret) {
+      return res.status(500).json({
+        error: 'LiveKit sunucu anahtarları yapılandırılmamış.'
+      });
+    }
+
+    const token = new AccessToken(apiKey, apiSecret, {
+      identity: participantName,
+      ttl: '1h'
+    });
+
+    token.addGrant({
+      roomJoin: true,
+      room: roomName,
+      canPublish: true,
+      canSubscribe: true
+    });
+
+    return res.json({
+      token: await token.toJwt()
+    });
+  } catch (error) {
+    console.error('LiveKit token hatası:', error);
+
+    return res.status(500).json({
+      error: 'Token oluşturulamadı.'
+    });
+  }
 });
 
 app.get('/rooms', (req, res) => {
