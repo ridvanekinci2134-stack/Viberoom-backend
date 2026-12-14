@@ -458,8 +458,8 @@ app.post('/auth/register', registerLimiter, async (req, res) => {
     const result = await pool.query(
   `INSERT INTO users
     (username, display_name, avatar, password_hash, role, coins, diamonds)
-   VALUES ($1, $2, $3, $4, 'user', 250, 0)
-   RETURNING id, username, display_name, avatar, role, coins, diamonds, created_at`,
+   VALUES ($1, $2, $3, $4, 'user', 500, 0)
+   RETURNING id, username, display_name AS "displayName", avatar, role, coins, diamonds, created_at`,
   [cleanUsername, cleanDisplayName, cleanAvatar, passwordHash]
 );
 
