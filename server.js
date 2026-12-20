@@ -115,7 +115,49 @@ async function initializeDatabase() {
         account_status VARCHAR(20) NOT NULL DEFAULT 'active' CHECK (account_status IN ('active', 'suspended', 'deleted')),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
+        );
+        CREATE TABLE IF NOT EXISTS custom_rooms (
+  id BIGSERIAL PRIMARY KEY,
+
+  owner_id BIGINT NOT NULL
+    REFERENCES users(id) ON DELETE CASCADE,
+
+  name VARCHAR(60) NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  category VARCHAR(30) NOT NULL DEFAULT 'Sohbet',
+
+  privacy VARCHAR(10) NOT NULL DEFAULT 'public'
+    CHECK (privacy IN ('public', 'private', 'hidden')),
+
+  pin_hash TEXT,
+
+  seat_count SMALLINT NOT NULL DEFAULT 4
+    CHECK (seat_count BETWEEN 1 AND 20),
+
+  theme_color VARCHAR(20) NOT NULL DEFAULT '#241631',
+  room_background_image TEXT,
+
+  effects_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  music JSONB,
+
+ is_active BOOLEAN NOT NULL DEFAULT TRUE,
+
+created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE custom_rooms
+DROP CONSTRAINT IF EXISTS custom_rooms_privacy_check;
+
+ALTER TABLE custom_rooms
+ADD CONSTRAINT custom_rooms_privacy_check
+CHECK (privacy IN ('public', 'private', 'hidden'));
+
+CREATE INDEX IF NOT EXISTS custom_rooms_active_idx
+ON custom_rooms(is_active, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS custom_rooms_owner_idx
+ON custom_rooms(owner_id);
 
       ALTER TABLE users
       ADD COLUMN IF NOT EXISTS password_hash TEXT;
@@ -663,10 +705,18 @@ function requireRole(...allowedRoles) {
 app.get('/auth/me', authenticateToken, async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT id, username, display_name, avatar, role, account_status
+      `SELECT
+         id,
+         username,
+         display_name AS "displayName",
+         avatar,
+         role,
+         account_status AS "accountStatus",
+         coins,
+         diamonds
        FROM users
        WHERE id = $1`,
-       [req.user.sub]
+      [req.user.sub]
     );
 
     if (result.rows.length === 0) {
@@ -675,13 +725,22 @@ app.get('/auth/me', authenticateToken, async (req, res) => {
       });
     }
 
-    res.json({
+    const user = result.rows[0];
+
+    if (user.accountStatus !== 'active') {
+      return res.status(403).json({
+        error: 'Hesabınız aktif değil.'
+      });
+    }
+
+    return res.json({
       message: 'Oturum doğrulandı.',
-      user: result.rows[0]
+      user
     });
   } catch (error) {
     console.error('Kullanıcı doğrulama hatası:', error);
-    res.status(500).json({
+
+    return res.status(500).json({
       error: 'Sunucu hatası.'
     });
   }
@@ -997,11 +1056,217 @@ app.post('/livekit/token', async (req, res) => {
 // Bu endpoint mevcut istemci uyumluluğu için korunmuştur.
 // Üretim hesabı kimlik doğrulaması eklenmeden yayıncı yetkisi verilmemelidir.
 
-app.get('/rooms', (_req, res) => {
-  const result = [];
-  for (const [roomId, room] of rooms.entries()) result.push({ roomId, userCount: room.users.size });
-  res.json(result);
+
+function mapCustomRoom(row) {
+  return {
+    id: String(row.id),
+    name: row.name,
+    emoji: row.emoji,
+    color: row.color,
+    description: row.description,
+    category: row.category,
+    privacy: row.privacy,
+    owner: row.owner,
+    ownerUsername: row.ownerUsername,
+    isCustom: true,
+    seatCount: row.seatCount,
+    themeColor: row.themeColor,
+    roomBackgroundImage: row.roomBackgroundImage,
+    effectsEnabled: row.effectsEnabled,
+    music: row.music,
+  };
+}
+
+// Ortak oda listesi
+app.get('/rooms', authenticateToken, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT
+        r.id,
+        r.name,
+        r.description,
+        r.category,
+        r.privacy,
+        r.seat_count AS "seatCount",
+        r.theme_color AS "themeColor",
+        r.room_background_image AS "roomBackgroundImage",
+        r.effects_enabled AS "effectsEnabled",
+        r.music,
+        u.display_name AS owner,
+        u.username AS "ownerUsername"
+      FROM custom_rooms r
+      JOIN users u ON u.id = r.owner_id
+      WHERE r.is_active = TRUE
+        AND r.privacy = 'public'
+      ORDER BY r.created_at DESC
+    `);
+
+    const resultRooms = result.rows.map(row => ({
+      ...mapCustomRoom({
+        ...row,
+        emoji: row.privacy === 'private' ? '🔒' : '💬',
+        color: '#7545B8',
+      }),
+      userCount: rooms.get(String(row.id))?.users.size || 0,
+    }));
+
+    res.json({ rooms: resultRooms });
+  } catch (error) {
+    console.error('Oda listesi hatası:', error);
+    res.status(500).json({ error: 'Odalar yüklenemedi.' });
+  }
 });
+
+// Yeni oda oluştur
+app.post('/rooms', authenticateToken, async (req, res) => {
+  try {
+    const {
+      name,
+      description,
+      category,
+      privacy,
+      pin,
+      seatCount,
+      themeColor,
+      roomBackgroundImage,
+      effectsEnabled,
+      music,
+      emoji,
+      color,
+    } = req.body || {};
+
+    const cleanName = String(name || '').trim();
+    const cleanPrivacy = String(privacy || 'public');
+
+    if (!cleanName || cleanName.length > 60) {
+      return res.status(400).json({
+        error: 'Oda adı 1-60 karakter arasında olmalıdır.',
+      });
+    }
+
+    if (!['public', 'private', 'hidden'].includes(cleanPrivacy)) {
+      return res.status(400).json({
+        error: 'Geçersiz oda gizlilik türü.',
+      });
+    }
+
+    if (
+      cleanPrivacy !== 'public' &&
+      (!/^\d{4,8}$/.test(String(pin || '')))
+    ) {
+      return res.status(400).json({
+        error: 'Özel ve gizli odalar için 4-8 haneli PIN gereklidir.',
+      });
+    }
+
+    const pinHash =
+      cleanPrivacy === 'public'
+        ? null
+        : await bcrypt.hash(String(pin), 12);
+
+    const result = await pool.query(
+      `INSERT INTO custom_rooms (
+        owner_id,
+        name,
+        description,
+        category,
+        privacy,
+        pin_hash,
+        seat_count,
+        theme_color,
+        room_background_image,
+        effects_enabled,
+        music
+      )
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+      RETURNING id`,
+      [
+        req.user.sub,
+        cleanName,
+        String(description || '').trim(),
+        String(category || 'Sohbet'),
+        cleanPrivacy,
+        pinHash,
+        Math.max(1, Math.min(20, Number(seatCount) || 4)),
+        String(themeColor || '#241631'),
+        roomBackgroundImage || null,
+        effectsEnabled !== false,
+        music ? JSON.stringify(music) : null,
+      ]
+    );
+
+    const roomId = String(result.rows[0].id);
+
+    const roomResult = await pool.query(
+      `SELECT
+        r.id,
+        r.name,
+        r.description,
+        r.category,
+        r.privacy,
+        r.seat_count AS "seatCount",
+        r.theme_color AS "themeColor",
+        r.room_background_image AS "roomBackgroundImage",
+        r.effects_enabled AS "effectsEnabled",
+        r.music,
+        u.display_name AS owner,
+        u.username AS "ownerUsername"
+      FROM custom_rooms r
+      JOIN users u ON u.id = r.owner_id
+      WHERE r.id = $1`,
+      [roomId]
+    );
+
+    const room = mapCustomRoom({
+      ...roomResult.rows[0],
+      emoji: emoji || (cleanPrivacy === 'private' ? '🔒' : '💬'),
+      color: color || '#7545B8',
+    });
+
+    io.emit('rooms:updated');
+
+    res.status(201).json({ room });
+  } catch (error) {
+    console.error('Oda oluşturma hatası:', error);
+    res.status(500).json({
+      error: 'Oda oluşturulamadı.',
+    });
+  }
+});
+
+// Oda sil
+app.delete('/rooms/:id', authenticateToken, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `UPDATE custom_rooms
+       SET is_active = FALSE, updated_at = NOW()
+       WHERE id = $1
+         AND owner_id = $2
+         AND is_active = TRUE
+       RETURNING id`,
+      [req.params.id, req.user.sub]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({
+        error: 'Oda bulunamadı veya silme yetkiniz yok.',
+      });
+    }
+
+    const roomId = String(result.rows[0].id);
+
+    io.in(roomId).emit('room:closed', { roomId });
+    io.emit('rooms:updated');
+
+    res.json({ success: true, roomId });
+  } catch (error) {
+    console.error('Oda silme hatası:', error);
+    res.status(500).json({
+      error: 'Oda silinemedi.',
+    });
+  }
+});
+
 
 // SOCKET.IO JWT KİMLİK DOĞRULAMA
 io.use(async (socket, next) => {
@@ -1170,17 +1435,19 @@ socket.on('room:join', (payload = {}) => {
 
     if (result.duplicate) {
       socket.emit('gift:result', {
-        success: true,
-        duplicate: true
-      });
+  success: true,
+  duplicate: true,
+  requestId: payload.requestId
+});
       return;
     }
 
     socket.emit('gift:result', {
-      success: true,
-      balance: result.senderBalance,
-      diamondAmount: result.diamondAmount
-    });
+  success: true,
+  balance: result.senderBalance,
+  diamondAmount: result.diamondAmount,
+  requestId: payload.requestId
+});
 
     io.to(roomId).emit('gift:show', {
       giftId: gift.id,
