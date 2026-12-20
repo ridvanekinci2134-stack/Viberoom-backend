@@ -1102,16 +1102,27 @@ app.get('/rooms', authenticateToken, async (req, res) => {
     OR r.owner_id = $1
   )
 ORDER BY r.created_at DESC
-`, [req.user.sub]);
+`, [req.user.sub]);cd
 
-    const resultRooms = result.rows.map(row => ({
+    const resultRooms = result.rows
+  .map(row => {
+    const userCount =
+      rooms.get(String(row.id))?.users.size || 0;
+
+    return {
       ...mapCustomRoom({
         ...row,
         emoji: row.privacy === 'private' ? '🔒' : '💬',
         color: '#7545B8',
       }),
-      userCount: rooms.get(String(row.id))?.users.size || 0,
-    }));
+      userCount,
+      ownerId: String(row.ownerId),
+    };
+  })
+  .filter(room =>
+    room.userCount > 0 ||
+    room.ownerId === String(req.user.sub)
+  );
 
     res.json({ rooms: resultRooms });
   } catch (error) {
@@ -1481,20 +1492,38 @@ socket.on('room:join', (payload = {}) => {
   });
 });
 
+
 function leaveRoom(socket) {
   const roomId = socket.data.roomId;
   if (!roomId) return;
+
   const room = rooms.get(roomId);
+
   if (room) {
     const user = room.users.get(socket.id);
+
     room.users.delete(socket.id);
-    socket.to(roomId).emit('room:userLeft', { username: user?.username });
-    io.to(roomId).emit('room:count', { count: room.users.size });
-    if (room.users.size === 0) rooms.delete(roomId);
+
+    socket.to(roomId).emit('room:userLeft', {
+      username: user?.username,
+    });
+
+    io.to(roomId).emit('room:count', {
+      count: room.users.size,
+    });
+
+    if (room.users.size === 0) {
+      rooms.delete(roomId);
+    }
   }
+
   socket.leave(roomId);
   socket.data.roomId = null;
+
+  // Diğer cihazlara oda listesini yenilemelerini bildir.
+  io.emit('rooms:updated');
 }
+
 
 async function start() {
   await initializeDatabase();
