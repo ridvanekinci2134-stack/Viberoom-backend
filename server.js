@@ -1369,12 +1369,14 @@ socket.on('room:join', (payload = {}) => {
 
   socket.to(normalizedRoomId).emit('room:userJoined', userData);
 
-  io.to(normalizedRoomId).emit('room:count', {
-    count: room.users.size
-  });
+ io.to(normalizedRoomId).emit('room:count', {
+  count: room.users.size
 });
 
+// Oda aktif oldu; diğer cihazların listesini yenile.
+io.emit('rooms:updated');
 
+});
   socket.on('chat:send', (payload = {}) => {
     const roomId = socket.data.roomId;
     if (!roomId || typeof payload.text !== 'string') return;
