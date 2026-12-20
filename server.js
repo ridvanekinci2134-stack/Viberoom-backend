@@ -1096,10 +1096,13 @@ app.get('/rooms', authenticateToken, async (req, res) => {
         u.username AS "ownerUsername"
       FROM custom_rooms r
       JOIN users u ON u.id = r.owner_id
-      WHERE r.is_active = TRUE
-        AND r.privacy = 'public'
-      ORDER BY r.created_at DESC
-    `);
+   WHERE r.is_active = TRUE
+  AND (
+    r.privacy = 'public'
+    OR r.owner_id = $1
+  )
+ORDER BY r.created_at DESC
+`, [req.user.sub]);
 
     const resultRooms = result.rows.map(row => ({
       ...mapCustomRoom({
